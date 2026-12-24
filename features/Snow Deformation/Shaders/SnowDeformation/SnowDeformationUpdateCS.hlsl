@@ -212,6 +212,8 @@ float GroundProfileForMaterial(SDMaterial material, uint kind, float distance, f
 	float melt = 0.0;
 	float meltFloor = 0.0;
 	bool noiseReady = false;
+	bool edgeReady = false;
+	float edgeNoise = 0.0;
 
 	uint word = 0;
 	uint hits = gsHits[0];
@@ -236,7 +238,12 @@ float GroundProfileForMaterial(SDMaterial material, uint kind, float distance, f
 			continue;
 
 		const float halfLength = max(stamp.z, 1e-3);
-		const float distance = StampDistance(SweptDelta(windowPosition, stamp.xy, motion.xy), stamp, shape);
+		// Break up the outline so trails crumble instead of being cut with a ruler. Never widens past the CPU bounds.
+		if (!edgeReady) {
+			edgeReady = true;
+			edgeNoise = FractalNoise(worldPosition, 14.0) * 0.12 + FractalNoise(worldPosition + 311.0, 4.0) * 0.07;
+		}
+		const float distance = StampDistance(SweptDelta(windowPosition, stamp.xy, motion.xy), stamp, shape) * (1.0 + max(edgeNoise, -0.15));
 		const float press = 1.0 - smoothstep(halfLength * Control.w, halfLength, distance);
 
 		[branch] if (surface.z > 0.5 && surface.z < 1.5)

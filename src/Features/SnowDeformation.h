@@ -2,6 +2,7 @@
 
 #include "Buffer.h"
 #include "Feature.h"
+#include "SnowHistory.h"
 #include "Utils/BodyCapsules.h"
 #include "Utils/StagingReadbackRing.h"
 
@@ -85,6 +86,9 @@ struct SnowDeformation : Feature
 		float Depth = 6.0f;
 		float Lifetime = 240.0f;
 		float TrianglePixels = 24.0f;
+		bool ReplayHistory = true;
+		float HistoryHours = 30.0f;
+		float SnowfallRefill = 0.012f;
 	};
 
 	Settings settings;
@@ -548,6 +552,9 @@ private:
 	void AppendHandStamps(std::vector<Stamp>& a_stamps);
 	[[nodiscard]] Stamp MakePressStamp(RE::TES* a_tes, const RE::NiPoint3& a_position, float a_radius, float a_landZ, float a_motionX, float a_motionY) const;
 	void AppendHeatStamps(std::vector<Stamp>& a_stamps);
+	/** @brief Presses footsteps left while this area was not simulated, aged by game time and snowfall. */
+	void AppendHistoryStamps(std::vector<Stamp>& a_stamps);
+	void LoadHistory();
 	void AppendImpactStamps(std::vector<Stamp>& a_stamps);
 	void BuildImpact(const ImpactEvent& a_event, std::vector<Stamp>& a_stamps);
 	void TrackShapeMotion(const void* a_key, const RE::NiPoint3& a_position, bool a_contact, float& a_motionX, float& a_motionY);
@@ -734,6 +741,16 @@ private:
 	std::atomic<bool> loadClearField = false;
 	std::atomic<bool> loadClearMotion = false;
 	bool gatherOnUpdate = false;
+
+	// Owned by the gather thread, except for the reset flag.
+	SnowHistory::Store history;
+	std::vector<SnowHistory::Hit> historyHits;
+	std::vector<RE::FormID> historyWorlds;
+	std::unordered_map<uint64_t, bool> historyWalkers;
+	std::atomic<bool> historyCleared = false;
+	std::chrono::steady_clock::time_point historyClearTime{};
+	uint32_t historyPass = 0;
+	std::atomic<uint32_t> historyStamps = 0;
 	std::atomic<uint32_t> physicsBodies = 0;
 	std::atomic<uint32_t> slowedMovers = 0;
 	mutable std::mutex slowMutex;

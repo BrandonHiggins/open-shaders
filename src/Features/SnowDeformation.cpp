@@ -58,16 +58,24 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	BlanketHeight,
 	Depth,
 	Lifetime,
-	TrianglePixels)
+	TrianglePixels,
+	ReplayHistory,
+	HistoryHours,
+	SnowfallRefill)
 
 namespace
 {
 	constexpr float kRimHeight = 0.2f;
 	constexpr float kRimWidth = 0.7f;
-	constexpr float kShoulder = 0.4f;
+	constexpr float kShoulder = 0.3f;
 	constexpr float kChurn = 0.8f;
 	constexpr float kRimNoise = 0.6f;
-	constexpr float kSnowfallRefill = 0.05f;
+	constexpr size_t kHistoryBudget = 40;
+	constexpr float kHistoryBootLength = 11.5f;
+	constexpr float kHistoryBootWidth = 5.75f;
+	constexpr float kHistoryMaxGap = 36.0f;
+	// Terrain materials and the blanket stream in after a clear, so the history is offered again as they settle.
+	constexpr std::array<float, 3> kHistoryPasses{ 2.5f, 8.0f, 20.0f };
 	constexpr float kFootReach = 48.0f;
 	constexpr float kGroundClearance = 2.0f;
 	constexpr float kMaxTessellation = 64.0f;
@@ -1413,6 +1421,7 @@ void SnowDeformation::ClearField()
 		ClearLevel(level);
 	windowValid = false;
 	snapshotValid = false;
+	historyCleared.store(true, std::memory_order_release);
 	lightingRejected.clear();
 	probeReadback.Reset();
 	std::scoped_lock lock(stampLock);
@@ -1807,6 +1816,15 @@ void SnowDeformation::GatherStamps()
 		if (settings.IncludeHands && globals::game::isVR)
 			AppendHandStamps(gatherStamps);
 		AppendHeatStamps(gatherStamps);
+		if (settings.ReplayHistory) {
+			if (auto calendar = RE::Calendar::GetSingleton(); calendar && player->GetWorldspace())
+				for (const auto& actor : actors)
+					if (!actor->IsDead() && !actor->IsOnMount()) {
+						const auto position = actor->GetPosition();
+						history.Record(player->GetWorldspace()->GetFormID(), actor->GetFormID(), position.x, position.y, position.z, calendar->GetCurrentGameTime());
+					}
+			AppendHistoryStamps(gatherStamps);
+		}
 	}
 	UpdateActorSinks(actors);
 	UpdateMoverSlow(actors);
@@ -2716,6 +2734,109 @@ void SnowDeformation::QueueImpact(ImpactEvent a_event)
 	impactQueue[(impactHead + impactCount++) % impactQueue.size()] = a_event;
 }
 
+void SnowDeformation::LoadHistory()
+{
+	constexpr auto path = "Data\\SKSE\\Plugins\\CommunityShaders\\SnowHistory.bin";
+	historyWorlds.clear();
+	if (!history.LoadFile(path)) {
+		logger::info("[SnowDeformation] No usable {}; only recorded footsteps are replayed", path);
+		return;
+	}
+	auto data = RE::TESDataHandler::GetSingleton();
+	size_t routes = 0;
+	for (const auto& world : history.worlds) {
+		historyWorlds.push_back(data ? data->LookupFormID(world.form, history.plugins[world.plugin]) : 0);
+		routes += world.routes.size();
+	}
+	logger::info("[SnowDeformation] Loaded {} NPC walks in {} worldspaces", routes, history.worlds.size());
+}
+
+void SnowDeformation::AppendHistoryStamps(std::vector<Stamp>& a_stamps)
+{
+	auto tes = globals::game::tes;
+	auto player = globals::game::player;
+	auto calendar = RE::Calendar::GetSingleton();
+	auto* space = player ? player->GetWorldspace() : nullptr;
+	if (!tes || !calendar || !space)
+		return;
+
+	const float days = calendar->GetCurrentGameTime();
+	float snowfall = 0.0f;
+	if (auto sky = globals::game::sky; sky && sky->currentWeather) {
+		const auto snows = [](const RE::TESWeather* a_weather) { return a_weather->data.flags.any(RE::TESWeather::WeatherDataFlag::kSnow); };
+		const bool current = snows(sky->currentWeather);
+		snowfall = SnowDeformationMath::BlendSnowfall(sky->lastWeather ? snows(sky->lastWeather) : current, current, sky->currentWeatherPct);
+	}
+	history.TrackSnow(days, snowfall);
+
+	const RE::FormID world = space->GetFormID();
+	const auto baked = world ? std::find(historyWorlds.begin(), historyWorlds.end(), world) : historyWorlds.end();
+	history.Enter(baked != historyWorlds.end() ? static_cast<int32_t>(baked - historyWorlds.begin()) : -1, world);
+
+	const auto now = std::chrono::steady_clock::now();
+	if (historyCleared.exchange(false, std::memory_order_acquire)) {
+		historyClearTime = now;
+		historyPass = 0;
+		historyWalkers.clear();
+	}
+	if (historyPass < kHistoryPasses.size() && std::chrono::duration<float>(now - historyClearTime).count() >= kHistoryPasses[historyPass]) {
+		++historyPass;
+		history.ResetApplied();
+	}
+	if (historyPass == 0 || a_stamps.size() >= kMaxStamps)
+		return;
+
+	// Snow buries prints per real second while it is loaded; convert so an absent hour counts the same.
+	const float secondsPerHour = 3600.0f / std::max(calendar->GetTimescale(), 1.0f);
+	const float buryPerHour = -std::log(1.0f - std::clamp(settings.SnowfallRefill, 0.0f, 0.5f)) * secondsPerHour;
+	const RE::NiPoint3 anchor = player->GetPosition();
+	history.Gather(world, anchor.x, anchor.y, days, settings.HistoryHours, buryPerHour, std::min(kHistoryBudget, kMaxStamps - a_stamps.size()), historyHits);
+
+	const float depth = std::clamp(settings.Depth, 1.0f, 20.0f);
+	const float blanket = std::clamp(settings.BlanketHeight, 0.0f, kMaxBlanketHeight);
+	auto data = RE::TESDataHandler::GetSingleton();
+	uint32_t placed = 0;
+	for (const auto& hit : historyHits) {
+		const auto& step = *hit.step;
+		if (const auto* route = history.RouteOf(step); route && data) {
+			const uint64_t key = static_cast<uint64_t>(route->npcPlugin) << 32 | route->npcForm;
+			auto [entry, fresh] = historyWalkers.try_emplace(key, true);
+			if (fresh) {
+				auto* walker = RE::TESForm::LookupByID<RE::Actor>(data->LookupFormID(route->npcForm, history.plugins[route->npcPlugin]));
+				entry->second = !walker || (!walker->IsDead() && !walker->IsDisabled());
+			}
+			if (!entry->second) {
+				hit.step->applied |= hit.flags;
+				continue;
+			}
+		}
+		const RE::NiPoint3 position{ step.x, step.y, step.z };
+		float landZ = 0.0f;
+		if (!tes->GetLandHeight(position, landZ) || !std::isfinite(landZ))
+			continue;
+		hit.step->applied |= hit.flags;
+		// Roads, bridges and porches are meshes above the terrain: nobody touched the snow there.
+		if (step.z - landZ > kHistoryMaxGap)
+			continue;
+		Stamp stamp{};
+		stamp.x = step.x;
+		stamp.y = step.y;
+		stamp.radius = kHistoryBootLength;
+		stamp.halfWidth = kHistoryBootWidth;
+		stamp.forwardX = step.forwardX;
+		stamp.forwardY = step.forwardY;
+		stamp.depth = depth * hit.strength;
+		stamp.rim = stamp.depth * kRimHeight;
+		// An old print has filled from the bottom up, so it no longer reaches the ground.
+		stamp.clearance = blanket * (1.0f - hit.strength);
+		stamp.landZ = landZ;
+		stamp.normalZ = LandNormalZ(tes, position, landZ);
+		a_stamps.push_back(stamp);
+		++placed;
+	}
+	historyStamps.fetch_add(placed, std::memory_order_relaxed);
+}
+
 void SnowDeformation::AppendImpactStamps(std::vector<Stamp>& a_stamps)
 {
 	if (a_stamps.size() + 9 > kMaxStamps)
@@ -3515,7 +3636,7 @@ void SnowDeformation::UpdateField()
 		const bool currentSnows = snows(sky->currentWeather);
 		snowfall = SnowDeformationMath::BlendSnowfall(sky->lastWeather ? snows(sky->lastWeather) : currentSnows, currentSnows, sky->currentWeatherPct);
 	}
-	const float keepPerSecond = SnowDeformationMath::KeepPerSecond(std::clamp(settings.Lifetime, 10.0f, 1800.0f), kSnowfallRefill, snowfall);
+	const float keepPerSecond = SnowDeformationMath::KeepPerSecond(std::clamp(settings.Lifetime, 10.0f, 1800.0f), settings.SnowfallRefill, snowfall);
 	const float snowDecay = deltaTime > 0.0f ? std::pow(keepPerSecond, deltaTime) : 1.0f;
 	float rainfall = 0.0f;
 	if (auto sky = globals::game::sky; useWeather && sky && sky->currentWeather) {
@@ -4814,6 +4935,7 @@ void SnowDeformation::PostPostLoad()
 
 void SnowDeformation::DataLoaded()
 {
+	LoadHistory();
 	if (auto source = RE::ScriptEventSourceHolder::GetSingleton()) {
 		source->AddEventSink<RE::TESSpellCastEvent>(&spellCastSink);
 		source->AddEventSink<RE::TESEquipEvent>(&equipSink);
@@ -4895,6 +5017,16 @@ void SnowDeformation::DrawSettings()
 	ImGui::SliderFloat(T(TKEY("lifetime"), "Lifetime"), &settings.Lifetime, 10.0f, 1800.0f, "%.0f s", ImGuiSliderFlags_AlwaysClamp);
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::TextWrapped("%s", T(TKEY("lifetime_tooltip"), "Seconds until a print has filled back in to a tenth of its depth. Prints fill faster while it is snowing."));
+	float refill = settings.SnowfallRefill * 100.0f;
+	if (ImGui::SliderFloat(T(TKEY("snowfall_refill"), "Snowfall Refill"), &refill, 0.0f, 10.0f, "%.1f %%/s", ImGuiSliderFlags_AlwaysClamp))
+		settings.SnowfallRefill = refill * 0.01f;
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextWrapped("%s", T(TKEY("snowfall_refill_tooltip"), "How much of a print each second of snowfall fills in. Lower keeps trails longer in a storm."));
+	ImGui::Checkbox(T(TKEY("replay_history"), "Past Footsteps"), &settings.ReplayHistory);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextWrapped("%s", T(TKEY("replay_history_tooltip"), "Presses in the walks people made before you arrived, from their daily schedules, and restores trails when you come back."));
+	if (settings.ReplayHistory)
+		ImGui::SliderFloat(T(TKEY("history_hours"), "Past Footsteps Fade"), &settings.HistoryHours, 2.0f, 96.0f, "%.0f h", ImGuiSliderFlags_AlwaysClamp);
 	ImGui::SliderFloat(T(TKEY("triangle_size"), "Triangle Size"), &settings.TrianglePixels, 2.0f, 32.0f, "%.0f px", ImGuiSliderFlags_AlwaysClamp);
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::TextWrapped("%s", T(TKEY("triangle_size_tooltip"), "On-screen size of the triangles generated over prints, in pixels. Lower is sharper and costs more."));
@@ -4907,6 +5039,7 @@ void SnowDeformation::DrawDebugSection()
 		return;
 
 	ImGui::Text("%s: %u", T(TKEY("debug_stamps"), "Stamps last frame"), debugShown.stamps);
+	ImGui::Text("%s: %u", T(TKEY("debug_history"), "Past footsteps pressed"), historyStamps.load(std::memory_order_relaxed));
 	ImGui::Text("%s: %u / %u", T(TKEY("debug_tiles"), "Active / updated tiles"), debugShown.activeTiles, debugShown.dispatchedTiles);
 	ImGui::Text("%s: %u / %u / %u / %u", T(TKEY("debug_draws"), "Displaced draws (depth / lighting / shadow / decal)"), debugShown.depthDraws, debugShown.lightingDraws, debugShown.shadowDraws, debugShown.decalDraws);
 	ImGui::Text("%s: %u / %u", T(TKEY("debug_rejects"), "Draws skipped (layout / camera)"), debugShown.layoutRejects, debugShown.skippedDraws);
@@ -5003,6 +5136,7 @@ json SnowDeformation::GetDiagnostics()
 		{ "ActorNoShapes", actorNoShapes.load(std::memory_order_relaxed) },
 		{ "ActorNoRootLand", actorNoRootLand.load(std::memory_order_relaxed) },
 		{ "BlanketReadyTexels", blanketReady },
+		{ "HistoryStamps", historyStamps.load(std::memory_order_relaxed) },
 		{ "SunkActors", sunkActors },
 		{ "DeepestSink", deepestSink }
 	};
@@ -5034,6 +5168,8 @@ void SnowDeformation::LoadSettings(json& o_json)
 	sanitize(settings.SnowSlowStrength, defaults.SnowSlowStrength, 0.0f, kMaxSlowStrength);
 	sanitize(settings.Lifetime, defaults.Lifetime, 10.0f, 1800.0f);
 	sanitize(settings.TrianglePixels, defaults.TrianglePixels, 2.0f, 32.0f);
+	sanitize(settings.HistoryHours, defaults.HistoryHours, 2.0f, 96.0f);
+	sanitize(settings.SnowfallRefill, defaults.SnowfallRefill, 0.0f, 0.1f);
 	for (size_t i = 1; i < settings.SurfaceDepth.size(); ++i) {
 		sanitize(settings.SurfaceDepth[i], defaults.SurfaceDepth[i], 0.0f, 3.0f);
 		sanitize(settings.SurfaceRadius[i], defaults.SurfaceRadius[i], 0.25f, 2.0f);
