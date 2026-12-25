@@ -181,14 +181,14 @@ namespace SnowHistory
 		/** @brief Notes a live footstep. Returns whether the actor moved far enough to log one. */
 		bool Record(uint32_t a_space, uint32_t a_actor, float a_x, float a_y, float a_z, float a_days)
 		{
-			auto& last = walkers[a_actor];
-			const float dx = a_x - last.x, dy = a_y - last.y;
+			auto& previous = walkers[a_actor];
+			const float dx = a_x - previous.x, dy = a_y - previous.y;
 			const float moved2 = dx * dx + dy * dy;
-			if (last.space == a_space && moved2 < kStride * kStride)
+			if (previous.space == a_space && moved2 < kStride * kStride)
 				return false;
-			const bool walked = last.space == a_space && moved2 < 200.0f * 200.0f;
-			const bool left = !last.left;
-			last = { a_x, a_y, a_space, left };
+			const bool walked = previous.space == a_space && moved2 < 200.0f * 200.0f;
+			const bool left = !previous.left;
+			previous = { a_x, a_y, a_space, left };
 			if (!walked)
 				return false;
 			const float inverse = 1.0f / std::sqrt(moved2);
@@ -283,7 +283,7 @@ namespace SnowHistory
 					return;
 				}
 				if (distance2 > kFineReach * kFineReach * kForget * kForget)
-					a_step.applied &= ~2u;
+					a_step.applied &= static_cast<uint8_t>(~2u);
 				const uint8_t want = distance2 < kFineReach * kFineReach ? 3 : (distance2 < kCoarseReach * kCoarseReach ? 1 : 0);
 				if ((want & ~a_step.applied) == 0)
 					return;

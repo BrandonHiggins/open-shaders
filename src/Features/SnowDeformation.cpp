@@ -2760,14 +2760,14 @@ void SnowDeformation::AppendHistoryStamps(std::vector<Stamp>& a_stamps)
 	if (!tes || !calendar || !space)
 		return;
 
-	const float days = calendar->GetCurrentGameTime();
+	const float gameDays = calendar->GetCurrentGameTime();
 	float snowfall = 0.0f;
 	if (auto sky = globals::game::sky; sky && sky->currentWeather) {
 		const auto snows = [](const RE::TESWeather* a_weather) { return a_weather->data.flags.any(RE::TESWeather::WeatherDataFlag::kSnow); };
 		const bool current = snows(sky->currentWeather);
 		snowfall = SnowDeformationMath::BlendSnowfall(sky->lastWeather ? snows(sky->lastWeather) : current, current, sky->currentWeatherPct);
 	}
-	history.TrackSnow(days, snowfall);
+	history.TrackSnow(gameDays, snowfall);
 
 	const RE::FormID world = space->GetFormID();
 	const auto baked = world ? std::find(historyWorlds.begin(), historyWorlds.end(), world) : historyWorlds.end();
@@ -2790,7 +2790,7 @@ void SnowDeformation::AppendHistoryStamps(std::vector<Stamp>& a_stamps)
 	const float secondsPerHour = 3600.0f / std::max(calendar->GetTimescale(), 1.0f);
 	const float buryPerHour = -std::log(1.0f - std::clamp(settings.SnowfallRefill, 0.0f, 0.5f)) * secondsPerHour;
 	const RE::NiPoint3 anchor = player->GetPosition();
-	history.Gather(world, anchor.x, anchor.y, days, settings.HistoryHours, buryPerHour, std::min(kHistoryBudget, kMaxStamps - a_stamps.size()), historyHits);
+	history.Gather(world, anchor.x, anchor.y, gameDays, settings.HistoryHours, buryPerHour, std::min(kHistoryBudget, kMaxStamps - a_stamps.size()), historyHits);
 
 	const float depth = std::clamp(settings.Depth, 1.0f, 20.0f);
 	const float blanket = std::clamp(settings.BlanketHeight, 0.0f, kMaxBlanketHeight);
